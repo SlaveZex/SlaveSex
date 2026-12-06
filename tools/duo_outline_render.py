@@ -9,7 +9,7 @@ W, H, SFPS, OFPS = 720, 1280, 60, 60
 BEATS = [0.07,0.46,0.93,1.39,1.86,2.3,2.76,3.23,3.69,4.16,4.6,5.06,5.53,5.99,6.46,6.9,7.36,
          7.83,8.29,8.75,9.22,9.68,10.15,10.59,11.05,11.52,11.98,12.45,12.91,13.37,13.84,14.3,14.76]
 CUTS = [3.967, 7.633, 11.167]
-DUR, TAIL = 15.1667, 1.5
+DUR, TAIL = 15.1667, 0.3
 TOTAL = DUR + TAIL
 SPOT = [(0.93, 1.86), (5.53, 6.46), (12.91, 13.84)]
 SPIN360 = 9.22            # in-scene 360 spin (centered on this beat)
@@ -25,15 +25,17 @@ def gfilter(I, p, r=8, eps=2e-3):
     mI, mp = bf(I), bf(p); a = (bf(I*p) - mI*mp)/(bf(I*I) - mI*mI + eps); b = mp - a*mI
     return np.clip(bf(a)*I + bf(b), 0, 1)
 def raw_layers(k):
-    main = np.zeros((640, 360), np.float32); ppl = main.copy(); car = main.copy(); inst = {}
+    main = np.zeros((H, W), np.float32); ppl = main.copy(); car = main.copy(); inst = {}
     for it in TR.get(k, []):
-        m = it['mask'].astype(np.float32)/255
+        m = cv2.GaussianBlur(it['mask'].astype(np.float32)/255, (0, 0), 1.3)
         if it['cls'] == 0:
             inst[it['id']] = m
             if it['id'] in MAIN_IDS: main = np.maximum(main, m)
             else: ppl = np.maximum(ppl, m)
-        elif it['conf'] > 0.45 and m.mean() > 0.01:
-            car = np.maximum(car, m)
+        elif it['conf'] > 0.6:
+            b = it['box']; ba = max((b[2]-b[0])*(b[3]-b[1]), 1)
+            fill = (it['mask'] > 127).sum()/ba
+            if 0.45 < fill < 0.95 and (b[2]-b[0]) > 120: car = np.maximum(car, m)
     return main, ppl, car, inst
 _LC = {}
 def layers_at(s, guide=None):
@@ -41,7 +43,7 @@ def layers_at(s, guide=None):
     fi = int(round(s*SFPS)); k = int(TKEYS[np.argmin(np.abs(TKEYS - fi))])
     if k in _LC: return _LC[k]
     acc = None
-    for dk, w in ((-1, 0.25), (0, 0.5), (1, 0.25)):          # temporal smoothing
+    for dk, w in ((0, 1.0),):                                  # precise: no temporal blending
         kk = k + dk if (k + dk) in TR else k
         L = raw_layers(kk)
         if acc is None: acc = [L[0]*w, L[1]*w, L[2]*w, {i: m*w for i, m in L[3].items()}]
@@ -49,7 +51,7 @@ def layers_at(s, guide=None):
             acc[0] += L[0]*w; acc[1] += L[1]*w; acc[2] += L[2]*w
             for i, m in L[3].items(): acc[3][i] = acc[3].get(i, 0) + m*w
     I = cv2.cvtColor(sf(k/SFPS), cv2.COLOR_RGB2GRAY).astype(np.float32)/255
-    def up(m): return gfilter(I, cv2.resize(m, (W, H), interpolation=cv2.INTER_CUBIC))
+    def up(m): return m
     res = (up(acc[0]), up(acc[1]), up(acc[2]), {i: up(m) for i, m in acc[3].items()})
     if len(_LC) > 6: _LC.clear()
     _LC[k] = res
@@ -77,7 +79,7 @@ def remap(t):
     if t >= DUR: return DUR - 1/SFPS
     for a, b in zip(bounds, bounds[1:]):
         if a <= t < b:
-            L = b-a; A = 0.62 if L > 0.45 else (0.4 if L > 0.25 else 0.0); u = (t-a)/L
+            L = b-a; A = (0.38 if L > 0.45 else (0.25 if L > 0.25 else 0.0)) if a < 13.8 else 0.0; u = (t-a)/L
             return a + L*(u - A*math.sin(2*math.pi*u)/(2*math.pi))
     return t
 def sf(s): return F[min(max(int(round(s*SFPS)), 0), N-1)]
@@ -108,8 +110,7 @@ def framing(t):
     return tuple(p + (c-p)*u for p, c in zip(prv, cur))
 
 def camera(t):
-    if t >= DUR:
-        u = (t-DUR)/TAIL; return 1.2 - 0.16*ease_out(u), -1.5*ease_out(u), 0.0, 0.0
+    if t >= DUR: return 1.0, 0.0, 0.0, 0.0
     z, ang, dx, dy = 1.0, 0.0, 0.0, 0.0
     for a, b in zip([0.0]+CUTS, CUTS+[DUR]):
         if a <= t < b: z += 0.05*ease_io((t-a)/(b-a))
@@ -122,7 +123,7 @@ def camera(t):
     for i, b in enumerate(BEATS):
         dt = t-b
         if 0 <= dt < 1.2:
-            strong = (i % 4 == 0); sgn = 1 if (i//2) % 2 else -1
+            strong = (i % 4 == 0) or i == len(BEATS)-1; sgn = 1 if (i//2) % 2 else -1
             z += (0.07 if strong else 0.02)*punch(dt)
             ang += (1.5 if strong else 0.45)*sgn*spring(dt, 3.0, 5.5)
             dx += (12 if strong else 4)*sgn*spring(dt, 2.6, 5.0)
@@ -283,7 +284,7 @@ for k in range(nout):
         nsrc = int(min(max((s1-s0)*SFPS*2, 1), 6))
         img = sum(sf(s0+(s1-s0)*j/nsrc).astype(np.float32) for j in range(nsrc))/(255.0*nsrc)
     else:
-        s0 = DUR - 2/SFPS; img = sf(s0).astype(np.float32)/255
+        s0 = s1 = DUR - 2/SFPS; img = sf(s0).astype(np.float32)/255
     img = grade(img)
     # outline levels: main always on, others pulse on beats, everything full in spotlight windows
     i = beat_idx(t)
@@ -307,8 +308,9 @@ for k in range(nout):
             g1 = grade(sf(remap(max(t-0.05, 0))).astype(np.float32)/255); g2 = grade(sf(remap(max(t-0.1, 0))).astype(np.float32)/255)
             e = echo*0.8
             img = np.dstack([img[...,0], img[...,1]*(1-e) + g1[...,1]*e, img[...,2]*(1-e) + g2[...,2]*e])
-    if t < DUR: img = emerge(img, t, s0)
-    img = draw_outlines(img, t, s0, lv_main, lv_ppl, lv_car, spot_d, reveal)
+    sm_ = (s0 + s1)/2 if t < DUR else s0
+    if t < DUR: img = emerge(img, t, sm_)
+    img = draw_outlines(img, t, sm_, lv_main, lv_ppl, lv_car, spot_d, reveal)
     acc = np.zeros_like(img)
     for j in range(ns):
         z, ang, dx, dy = fit(*camera(t + SHUTTER*j/max(ns-1, 1)))
@@ -319,12 +321,12 @@ for k in range(nout):
         R = cv2.warpAffine(y[...,0], cv2.getRotationMatrix2D((W/2, H/2), 0, 1+ca), (W, H), borderMode=cv2.BORDER_REFLECT)
         B = cv2.warpAffine(y[...,2], cv2.getRotationMatrix2D((W/2, H/2), 0, 1-ca), (W, H), borderMode=cv2.BORDER_REFLECT)
         y = np.dstack([R, y[...,1], B])
-    bloom = sum(0.3*math.exp(-abs(t-c)*30) for c in CUTS + [SPIN360, ZOOMTHRU])
+    bloom = sum(0.3*math.exp(-abs(t-c)*30) for c in CUTS + [SPIN360, ZOOMTHRU]) + (0.35*math.exp(-(t-14.76)*14) if t >= 14.76 else 0)
     if bloom > 0.01:
         sm = cv2.GaussianBlur(cv2.resize(y, (W//4, H//4)), (0, 0), 10)
         y = y*(1+bloom*0.5) + cv2.resize(sm, (W, H))*bloom
     if t < 0.2: y = y*ease_out(t/0.2)
-    if t >= DUR: y = y*(1-ease_in((t-DUR-0.35)/(TAIL-0.35)))
+    if t >= DUR - 0.04: y = y*0
     # warm light leak sweeping across on transitions
     for c in CUTS + [SPIN360]:
         u = (t - (c-0.12))/0.45
@@ -336,7 +338,6 @@ for k in range(nout):
     bar = 0.0
     for a, b in SPOT:
         if a-0.05 <= t < b+0.2: bar = max(bar, ease_out((t-a+0.05)/0.15)*(1-ease_in((t-b)/0.2)))
-    if t >= DUR: bar = max(bar, ease_out((t-DUR)/0.4))
     if bar > 0.005:
         bh = int(H*0.085*bar)
         y[:bh] = 0; y[H-bh:] = 0
