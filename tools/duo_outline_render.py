@@ -254,6 +254,121 @@ def emerge(img, t, s):
         return out*(1-o3) + img*o3
     return img
 
+
+# ======================= v12 extras: emojis, sticker, clones =======================
+from PIL import Image as _PI
+EMO = {}
+for _n in ('fire', 'cool', 'money', 'heart', 'crown'):
+    _a = np.asarray(_PI.open(f'emo/{_n}.png').convert('RGBA')).astype(np.float32)/255
+    EMO[_n] = _a
+def box_near(s, iid):
+    k = int(TKEYS[np.argmin(np.abs(TKEYS - int(round(s*SFPS))))])
+    return box_of(k, iid)
+def ease_back(x, o=2.2):
+    x = clamp01(x); return 1 + (o+1)*(x-1)**3 + o*(x-1)**2
+def paste_rgba(img, rgba, cx, cy, size, ang=0.0, alpha=1.0, shadow=True):
+    h0, w0 = rgba.shape[:2]; sc = size/max(h0, w0)
+    if sc <= 0.02 or alpha <= 0.01: return img
+    M = cv2.getRotationMatrix2D((w0/2, h0/2), ang, sc)
+    M[0, 2] += cx - w0/2; M[1, 2] += cy - h0/2
+    lay = cv2.warpAffine(rgba, M, (W, H), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0))
+    a = lay[..., 3:4]*alpha
+    if shadow:
+        sh = cv2.GaussianBlur(np.roll(np.roll(a[..., 0], int(size*0.06), 0), int(size*0.04), 1), (0, 0), size*0.06)[..., None]
+        img = img*(1 - sh*0.45)
+    return img*(1-a) + lay[..., :3]*a
+# (start, end, emoji, anchor id or None, anchor mode, size, dx, dy)
+EMOJI_EV = [
+    (0.98, 1.84, 'fire', 2, 'head', 115, 0, -70),
+    (5.58, 6.44, 'fire', 2, 'head', 115, 0, -70),
+    (12.95, 13.82, 'crown', 155, 'crown', 110, 0, 0),
+    (10.15, 10.58, 'cool', 155, 'face', 0, 0, 0),
+    (9.85, 10.5, 'heart', 154, 'side', 70, -60, 0),
+    (9.95, 10.5, 'heart', 123, 'side', 70, 60, 0),
+    (12.05, 12.85, 'heart', 174, 'side', 70, -60, 0),
+    (12.15, 12.85, 'heart', 123, 'side', 70, 60, 0),
+]
+MONEY = (4.16, 5.05)       # money burst from the car (scene 2)
+_rng_m = np.random.default_rng(11)
+MONEY_P = [dict(vx=_rng_m.uniform(-520, 520), vy=_rng_m.uniform(-1150, -700), rot=_rng_m.uniform(-400, 400),
+                sz=_rng_m.uniform(60, 95), dl=_rng_m.uniform(0, 0.12)) for _ in range(9)]
+def emojis(img, t, s):
+    for a, b, nm, iid, mode, size, ox, oy in EMOJI_EV:
+        if not (a <= t < b): continue
+        bx = box_near(s, iid)
+        if bx is None: continue
+        bw, bh = bx[2]-bx[0], bx[3]-bx[1]; cx = (bx[0]+bx[2])/2
+        if mode == 'head': cy = bx[1] + oy; cx += ox
+        elif mode == 'crown': cy = bx[1] + 10; size = bw*0.5
+        elif mode == 'face': cy = bx[1] + bh*0.085; size = bw*0.36
+        else: cy = bx[1] + bh*0.08 + 18*math.sin((t-a)*7); cx += ox + (bw/2)*np.sign(ox)
+        u_in = ease_back((t-a)/0.2); u_out = 1 - ease_in((t-(b-0.12))/0.12)
+        sc = max(u_in*u_out, 0)
+        bob = 8*math.sin((t-a)*2*math.pi*2.15)
+        ang = 10*math.sin((t-a)*9)*math.exp(-(t-a)*3) + (6*math.sin((t-a)*5) if nm == 'fire' else 0)
+        if mode == 'face': bob = 0; ang = 0
+        img = paste_rgba(img, EMO[nm], cx, cy + bob, size*sc, ang, 1.0)
+    a, b = MONEY
+    if a <= t < b:
+        bx = None
+        k = int(TKEYS[np.argmin(np.abs(TKEYS - int(round(s*SFPS))))])
+        for it in TR.get(k, []):
+            if it['cls'] != 0 and it['conf'] > 0.5: bx = it['box']
+        ox, oy = ((bx[0]+bx[2])/2, bx[1] + (bx[3]-bx[1])*0.3) if bx else (W*0.5, H*0.78)
+        for p in MONEY_P:
+            tt = t - a - p['dl']
+            if tt < 0: continue
+            x = ox + p['vx']*tt; y = oy + p['vy']*tt + 0.5*2600*tt*tt
+            fade = 1 - ease_in((t-(b-0.2))/0.2)
+            img = paste_rgba(img, EMO['money'], x, y, p['sz']*ease_back(tt/0.15), p['rot']*tt, fade)
+    return img
+
+STICKER = (2.84, 3.62, 2)        # main character turns into a die-cut sticker
+def sticker(img, t, s):
+    a, b, iid = STICKER
+    if not (a <= t < b): return img
+    _, _, _, inst = layers_at(s)
+    if iid not in inst: return img
+    u = ease_back((t-a)/0.22, 1.6)*(1-ease_in((t-(b-0.16))/0.16))
+    m = (inst[iid] > 0.5).astype(np.uint8)
+    bx = box_near(s, iid)
+    if bx is None or m.sum() < 500: return img
+    cx, cy = (bx[0]+bx[2])/2, (bx[1]+bx[3])/2
+    border = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))).astype(np.float32)
+    border = cv2.GaussianBlur(border, (0, 0), 1.0)
+    rgba_col = np.where(m[..., None] > 0, img, 1.0)               # subject + white die-cut border
+    M = cv2.getRotationMatrix2D((cx, cy), -7*u, 1 + 0.13*u); M[1, 2] -= 30*u
+    lay = cv2.warpAffine(rgba_col, M, (W, H), borderMode=cv2.BORDER_REFLECT)
+    al = cv2.warpAffine(border, M, (W, H))[..., None]*min(1, u*1.4)
+    sh = cv2.GaussianBlur(np.roll(np.roll(al[..., 0], 22, 0), 14, 1), (0, 0), 12)[..., None]
+    base = img*(1 - 0.25*min(1, u))
+    base = base*(1 - sh*0.6)
+    return base*(1-al) + lay*al
+
+CLONES = (13.0, 13.82, 155, [174, 123])     # main character clones step out from behind everyone
+def clones(img, t, s):
+    a, b, mid, others = CLONES
+    if not (a <= t < b): return img
+    u = ease_snap((t-a)/0.25)*(1-ease_in((t-(b-0.18))/0.18))
+    if u < 0.01: return img
+    _, _, _, inst = layers_at(s)
+    mb = box_near(s, mid)
+    if mb is None or mid not in inst: return img
+    mcx = (mb[0]+mb[2])/2
+    out = img.copy()
+    occl = inst[mid].copy()
+    for o in others:
+        if o in inst: occl = np.maximum(occl, inst[o])
+    for sgn in (-1, 1):
+        off = sgn*175*u; sc = 0.9; fy = mb[3]
+        M = np.float32([[sc, 0, off + (1-sc)*mcx], [0, sc, (1-sc)*fy - 18*u]])
+        gm = cv2.warpAffine(inst[mid], M, (W, H))[..., None]*min(1, u*1.3)
+        out = out*(1-gm) + cv2.warpAffine(img, M, (W, H))*0.72*gm
+        o = outline(gm[..., 0], 1)
+        if o is not None: out = out*(1-o[..., None]*0.7*u) + C1*o[..., None]*0.7*u
+    o3 = cv2.GaussianBlur(cv2.dilate(np.clip(occl*1.6, 0, 1), KER[2]), (0, 0), 1.2)[..., None]
+    return out*(1-o3) + img*o3
+
 def draw_outlines(img, t, s, lv_main, lv_ppl, lv_car, spot_d, reveal=1.0):
     mm, pp, cc, _ = layers_at(s)
     out = img
@@ -327,8 +442,9 @@ for k in range(nout):
             e = echo*0.8
             img = np.dstack([img[...,0], img[...,1]*(1-e) + g1[...,1]*e, img[...,2]*(1-e) + g2[...,2]*e])
     sm_ = (s0 + s1)/2 if t < DUR else s0
-    if t < DUR: img = emerge(img, t, sm_)
+    if t < DUR: img = emerge(img, t, sm_); img = clones(img, t, sm_)
     img = draw_outlines(img, t, sm_, lv_main, lv_ppl, lv_car, spot_d, reveal)
+    if t < DUR: img = sticker(img, t, sm_); img = emojis(img, t, sm_)
     acc = np.zeros_like(img)
     for j in range(ns):
         z, ang, dx, dy = fit(*camera(t + SHUTTER*j/max(ns-1, 1)))
