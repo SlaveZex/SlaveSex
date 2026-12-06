@@ -512,6 +512,91 @@ def emojis2(img, t, s):
             img = paste2(img, EMO['money'], x, y, sz, sz, p['rot']*tt, fade, (0.3, 1, 0.4))
     return img
 
+from PIL import ImageFont as _IF, ImageDraw as _ID
+F_BIG = _IF.truetype('fonts/Anton-Regular.ttf', 300)
+F_SM = _IF.truetype('fonts/InstrumentSerif-Italic.ttf', 104)
+_GL = {}
+def glyph(ch, font, key):
+    k = (ch, key)
+    if k not in _GL:
+        bb = font.getbbox(ch); w = max(bb[2]-bb[0], 1) + 20; h = font.size*1.5
+        im = _PI.new('RGBA', (int(w), int(h)), (0, 0, 0, 0))
+        _ID.Draw(im).text((10 - bb[0], 0), ch, font=font, fill=(255, 255, 255, 255))
+        _GL[k] = (np.asarray(im).astype(np.float32)/255, font.getlength(ch), 10 - bb[0])
+    return _GL[k]
+TEXTS = [  # start, end, big word, small italic, big centre y (frac of H), small colour
+    (0.93, 1.86, 'LATE', 'night energy', 0.40, C2),
+    (5.53, 6.46, 'VIBES', 'only', 0.44, C1),
+    (12.91, 13.84, 'MAIN', 'character', 0.40, C2),
+]
+def _place(canvas_rgb, canvas_a, g, x, y, sc, alpha, col):
+    a = g[..., 3]
+    h0, w0 = a.shape
+    M = np.float32([[sc, 0, x], [0, sc, y]])
+    al = cv2.warpAffine(a, M, (W, H))*alpha
+    canvas_a[:] = np.maximum(canvas_a, al)
+    canvas_rgb[:] = canvas_rgb*(1-al[..., None]) + np.array(col, np.float32)*al[..., None]
+def text_layer(t, which):
+    for a, b, big, small, cyf, scol in TEXTS:
+        if not (a <= t < b): continue
+        rgb = np.zeros((H, W, 3), np.float32); al = np.zeros((H, W), np.float32)
+        out_p = ease_in((t-(b-0.16))/0.16)
+        if which == 'big':
+            pulse = 1 + 0.035*punch(last_beat_dt(t), 60, 8)
+            track = 6 + 22*ease_out((t-a)/(b-a))
+            widths = [glyph(c, F_BIG, 'b')[1] for c in big]
+            total = sum(widths) + track*(len(big)-1)
+            sc0 = min(1.0, (W*0.92)/total)*pulse
+            x = W/2 - total*sc0/2; cy = H*cyf
+            for j, c in enumerate(big):
+                g, adv, gox = glyph(c, F_BIG, 'b')
+                p = ease_snap((t-a-0.03*j)/0.22)
+                if p <= 0: x += (adv+track)*sc0; continue
+                e = clamp01(out_p*1.4 - 0.08*j)
+                sc = sc0*(1 + 0.35*(1-p))
+                yy0 = cy - F_BIG.size*0.75*sc + 140*(1-p) - 120*e
+                _place(rgb, al, g, x - gox*sc - (sc-sc0)*adv/2, yy0, sc, p*(1-e), (1, 1, 1))
+                x += (adv+track)*sc0
+            return rgb, al
+        else:
+            tt = t - a - 0.14
+            if tt <= 0: return None
+            widths = [glyph(c, F_SM, 's')[1] for c in small]
+            total = sum(widths)
+            x = W/2 - total/2 + 40; cy = H*cyf + F_BIG.size*0.42
+            x0s = x
+            for j, c in enumerate(small):
+                g, adv, gox = glyph(c, F_SM, 's')
+                x = x0s + F_SM.getlength(small[:j])
+                p = ease_out((tt - 0.025*j)/0.16)
+                if p > 0:
+                    _place(rgb, al, g, x - gox, cy - F_SM.size*0.75 + 30*(1-p) - 60*out_p, 1.0, p*(1-out_p), scol)
+                x += adv
+            return rgb, al
+    return None
+def text_behind(img, t, s):
+    L = text_layer(t, 'big')
+    if L is None: return img
+    rgb, al = L
+    sh = cv2.GaussianBlur(np.roll(np.roll(al, 10, 0), 6, 1), (0, 0), 10)[..., None]
+    out = img*(1 - sh*0.55)
+    glow = cv2.GaussianBlur(al, (0, 0), 14)[..., None]*np.array([0.5, 0.9, 1.0], np.float32)*0.35
+    out = out + glow
+    a3 = al[..., None]*0.96
+    out = out*(1-a3) + rgb*a3
+    mm, pp, _, _ = layers_at(s)
+    people = cv2.GaussianBlur(np.clip(np.maximum(mm, pp)*1.3, 0, 1), (0, 0), 1.0)[..., None]
+    return out*(1-people) + img*people
+def text_front(img, t):
+    L = text_layer(t, 'small')
+    if L is None: return img
+    rgb, al = L
+    glow = cv2.GaussianBlur(al, (0, 0), 9)[..., None]
+    col = rgb/np.maximum(al[..., None], 1e-3)
+    img = img + glow*col*0.9
+    a3 = al[..., None]
+    return img*(1-a3) + rgb*a3 + a3*0.15
+
 def draw_outlines(img, t, s, lv_main, lv_ppl, lv_car, spot_d, reveal=1.0):
     mm, pp, cc, _ = layers_at(s)
     out = img
@@ -520,6 +605,7 @@ def draw_outlines(img, t, s, lv_main, lv_ppl, lv_car, spot_d, reveal=1.0):
         gray = (0.2126*img[...,0]+0.7152*img[...,1]+0.0722*img[...,2])[..., None]
         world = cv2.GaussianBlur(img*0.35 + gray*0.65, (0, 0), 3.5)*0.4
         out = img*(1-spot_d) + (world*(1-allm) + img*allm)*spot_d
+    if t < DUR: out = text_behind(out, t, s)
     fld = duo_field(t)
     glow_acc = np.zeros((H, W), np.float32)
     line_acc = np.zeros((H, W), np.float32)
@@ -588,6 +674,7 @@ for k in range(nout):
     if t < DUR: img = emerge(img, t, sm_); img = clones(img, t, sm_)
     img = draw_outlines(img, t, sm_, lv_main, lv_ppl, lv_car, spot_d, reveal)
     if t < DUR + 0.3: img = emojis2(img, t, sm_)
+    if t < DUR: img = text_front(img, t)
     acc = np.zeros_like(img)
     for j in range(ns):
         z, ang, dx, dy = fit(*camera(t + SHUTTER*j/max(ns-1, 1)))
