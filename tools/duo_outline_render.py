@@ -14,6 +14,10 @@ TOTAL = DUR + TAIL
 SPOT = [(0.93, 1.86), (5.53, 6.46), (12.91, 13.84)]
 SPIN360 = 9.22            # in-scene 360 spin (centered on this beat)
 ZOOMTHRU = 13.84          # in-scene zoom-through
+FX = [(1.86,'whipx',1),(2.76,'zoomout',0),(3.23,'whipy',-1),(4.6,'roll',1),(5.06,'zoomin',0),
+      (6.46,'whipx',-1),(6.9,'whipy',1),(8.29,'zoomin',0),(8.75,'whipx',1),(10.59,'roll',-1),
+      (11.52,'zoomout',0),(12.45,'whipy',-1),(14.3,'spin',1)]
+FX_T = [f[0] for f in FX]
 
 raw = subprocess.run(['ffmpeg','-v','error','-i',SRC,'-f','rawvideo','-pix_fmt','rgb24','-'], stdout=subprocess.PIPE).stdout
 F = np.frombuffer(raw, np.uint8).reshape(-1, H, W, 3); N = len(F)
@@ -103,7 +107,7 @@ def framing(t):
     if i < 0 or t >= DUR: return 1.0, 0.0, 0.0
     cur = FRAMES[i % 4]; prv = FRAMES[(i-1) % 4] if i > 0 else FRAMES[0]
     # no tight framing right around scene cuts / special moves
-    def ok(tt): return all(abs(tt-c) > 0.35 for c in CUTS) and abs(tt-SPIN360) > 0.3 and abs(tt-ZOOMTHRU) > 0.3
+    def ok(tt): return all(abs(tt-c) > 0.35 for c in CUTS + FX_T) and abs(tt-SPIN360) > 0.3 and abs(tt-ZOOMTHRU) > 0.3
     if not ok(BEATS[i]): cur = FRAMES[0]
     if i > 0 and not ok(BEATS[i-1]): prv = FRAMES[0]
     u = ease_snap((t-BEATS[i])/SNAP)
@@ -143,6 +147,20 @@ def camera(t):
         if t < SPIN360: ang += 360*ease_in((t-(SPIN360-0.22))/0.22)*0.75
         else: ang += 270 + 90*ease_snap((t-SPIN360)/0.12)
         z *= 1.05
+    for c, kind, d in FX:
+        pre, post = 0.09, 0.13
+        if not (c-pre <= t < c+post): continue
+        q = ease_in((t-(c-pre))/pre) if t < c else 1-ease_snap((t-c)/post)
+        if kind == 'whipx': dx += (-d if t < c else d)*0.33*W*q; z *= 1 + 0.72*q
+        elif kind == 'whipy': dy += (-d if t < c else d)*0.25*H*q; z *= 1 + 0.6*q
+        elif kind == 'zoomin': z *= 1 + 0.85*q
+        elif kind == 'zoomout':
+            if t >= c: z *= 1 + 0.75*q
+            else: z *= 1 + 0.12*q
+        elif kind == 'roll': ang += (d if t < c else -d)*50*q; z *= 1 + 0.15*q
+        elif kind == 'spin':
+            if t < c: ang += d*270*ease_in((t-(c-pre-0.06))/(pre+0.06))
+            else: ang += d*(270 + 90*ease_snap((t-c)/post))
     if ZOOMTHRU-0.1 <= t < ZOOMTHRU: z *= 1 + 0.8*ease_in((t-(ZOOMTHRU-0.1))/0.1)
     if ZOOMTHRU <= t < ZOOMTHRU+0.14: z *= 1 + 0.8*(1-ease_snap((t-ZOOMTHRU)/0.14))
     return z, ang, dx, dy
@@ -321,7 +339,7 @@ for k in range(nout):
         R = cv2.warpAffine(y[...,0], cv2.getRotationMatrix2D((W/2, H/2), 0, 1+ca), (W, H), borderMode=cv2.BORDER_REFLECT)
         B = cv2.warpAffine(y[...,2], cv2.getRotationMatrix2D((W/2, H/2), 0, 1-ca), (W, H), borderMode=cv2.BORDER_REFLECT)
         y = np.dstack([R, y[...,1], B])
-    bloom = sum(0.3*math.exp(-abs(t-c)*30) for c in CUTS + [SPIN360, ZOOMTHRU]) + (0.35*math.exp(-(t-14.76)*14) if t >= 14.76 else 0)
+    bloom = sum(0.3*math.exp(-abs(t-c)*30) for c in CUTS + [SPIN360, ZOOMTHRU] + FX_T) + (0.35*math.exp(-(t-14.76)*14) if t >= 14.76 else 0)
     if bloom > 0.01:
         sm = cv2.GaussianBlur(cv2.resize(y, (W//4, H//4)), (0, 0), 10)
         y = y*(1+bloom*0.5) + cv2.resize(sm, (W, H))*bloom
