@@ -166,7 +166,7 @@ def outline(m, width, inner_gap=0):
     o = cv2.dilate(mb, KER[width]) - (cv2.dilate(mb, KER[inner_gap]) if inner_gap else mb)
     return cv2.GaussianBlur(o.astype(np.float32), (0, 0), 0.7)
 
-def draw_outlines(img, t, s, lv_main, lv_ppl, lv_car, spot_d):
+def draw_outlines(img, t, s, lv_main, lv_ppl, lv_car, spot_d, reveal=1.0):
     mm, pp, cc, _ = layers_at(s)
     out = img
     if spot_d > 0.01:                                           # spotlight: world dims around everyone
@@ -184,6 +184,12 @@ def draw_outlines(img, t, s, lv_main, lv_ppl, lv_car, spot_d):
         line_acc = np.maximum(line_acc, o*lv)
         glow_acc += o*lv*gl
     if line_acc.max() <= 0: return out
+    if reveal < 0.999:                                   # line draws itself around the main character
+        cx, cy = main_center(s)
+        angf = (np.arctan2(yy-cy, xx-cx) + math.pi)/(2*math.pi)
+        rv = np.clip((reveal*1.15 - angf)/0.15, 0, 1)
+        head = np.exp(-((reveal*1.15 - angf)/0.03)**2)*(reveal < 1)
+        line_acc = line_acc*rv + line_acc*head*1.5; glow_acc = glow_acc*rv + glow_acc*head*2.5
     g1 = cv2.GaussianBlur(glow_acc, (0, 0), 5); g2 = cv2.GaussianBlur(glow_acc, (0, 0), 16)
     glow = (g1*1.4 + g2*1.8)[..., None]*fld
     # chromatic offset on the line itself for that RGB-split look
@@ -221,11 +227,21 @@ for k in range(nout):
     for a, b in SPOT:
         if a <= t < b+0.15: spot_d = max(spot_d, ease_out((t-a)/0.08)*(1-ease_in((t-b)/0.15)))
     outro = clamp01((t-DUR)/0.25) if t >= DUR else 0
-    lv_main = min(1.0, 0.6 + 0.4*eb + spot_d + outro)
-    lv_ppl = min(1.0, 0.15 + 0.55*eb + 0.3*db + spot_d + outro)
-    lv_car = min(1.0, 0.3 + 0.7*db + 0.25*eb + 0.5*spot_d + 0.6*outro)
+    lv_main = min(1.0, 0.5 + 0.5*eb + spot_d + outro)
+    lv_ppl = min(1.0, 0.9*db + spot_d + outro)
+    lv_car = min(1.0, 0.9*db + 0.6*spot_d + 0.7*outro)
     if i >= 0 and t < 0.25: lv_main = lv_ppl = lv_car = 0                   # clean open
-    img = draw_outlines(img, t, s0, lv_main, lv_ppl, lv_car, spot_d)
+    reveal = 1.0
+    for a, b in [(0.25, 0)] + [(a, 0) for a, _ in SPOT]:
+        if a <= t < a + 0.3: reveal = ease_io((t-a)/0.3)
+    # RGB time echo on strong beats: colour channels sampled from earlier moments
+    if t < DUR:
+        echo = max((math.exp(-(t-b)*9) for b in BEATS[::4] if 0 <= t-b < 0.5), default=0)
+        if echo > 0.05:
+            g1 = grade(sf(remap(max(t-0.05, 0))).astype(np.float32)/255); g2 = grade(sf(remap(max(t-0.1, 0))).astype(np.float32)/255)
+            e = echo*0.8
+            img = np.dstack([img[...,0], img[...,1]*(1-e) + g1[...,1]*e, img[...,2]*(1-e) + g2[...,2]*e])
+    img = draw_outlines(img, t, s0, lv_main, lv_ppl, lv_car, spot_d, reveal)
     acc = np.zeros_like(img)
     for j in range(ns):
         z, ang, dx, dy = fit(*camera(t + SHUTTER*j/max(ns-1, 1)))
@@ -242,7 +258,21 @@ for k in range(nout):
         y = y*(1+bloom*0.5) + cv2.resize(sm, (W, H))*bloom
     if t < 0.2: y = y*ease_out(t/0.2)
     if t >= DUR: y = y*(1-ease_in((t-DUR-0.35)/(TAIL-0.35)))
+    # warm light leak sweeping across on transitions
+    for c in CUTS + [SPIN360]:
+        u = (t - (c-0.12))/0.45
+        if 0 <= u < 1:
+            cxl = -0.3*W + u*1.6*W
+            leak = np.exp(-(((xx-cxl)/(W*0.35))**2 + ((yy-H*0.35)/(H*0.6))**2))*math.sin(math.pi*u)
+            y = y + leak[..., None]*np.array([1.0, 0.45, 0.15], np.float32)*0.55
     y = y*VIG
+    bar = 0.0
+    for a, b in SPOT:
+        if a-0.05 <= t < b+0.2: bar = max(bar, ease_out((t-a+0.05)/0.15)*(1-ease_in((t-b)/0.2)))
+    if t >= DUR: bar = max(bar, ease_out((t-DUR)/0.4))
+    if bar > 0.005:
+        bh = int(H*0.085*bar)
+        y[:bh] = 0; y[H-bh:] = 0
     enc.stdin.write((np.clip(y, 0, 1)*255+0.5).astype(np.uint8).tobytes())
     if k % 120 == 0: print(k, '/', nout, file=sys.stderr, flush=True)
 enc.stdin.close(); enc.wait()
