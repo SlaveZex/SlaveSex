@@ -102,19 +102,20 @@ def warp(img, z, ang, dx, dy):
 
 yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
 rr = np.sqrt(((xx-W/2)/(W/2))**2 + ((yy-H/2)/(H/2))**2)
-VIG = np.clip(1.06 - 0.2*rr**2.2, 0.72, 1)[..., None].astype(np.float32)
+VIG = np.clip(1.08 - 0.34*rr**2.0, 0.55, 1)[..., None].astype(np.float32)
 
 def grade(x):
     # filmic: gentle S-curve, highlight roll-off, subtle split-tone, natural saturation
     l = (0.2126*x[...,0]+0.7152*x[...,1]+0.0722*x[...,2])[..., None]
-    x = l + (x-l)*1.12
-    x = np.clip(x, 0, 1)
+    x = l + (x-l)*1.1
+    x = np.clip((x*0.84 - 0.025)/0.975, 0, 1)                          # darker, deeper blacks
+    x = x**1.12
     s = x*x*(3-2*x); x = x*0.7 + s*0.3
     x = x + (1-l)**3*np.array([-0.01, 0.004, 0.022], np.float32) + l**2*np.array([0.02, 0.008, -0.015], np.float32)
     x = np.where(x > 0.8, 0.8 + (x-0.8)*0.6, x)                     # roll-off
     bl = cv2.GaussianBlur(x, (0, 0), 1.2); x = x + (x-bl)*0.6        # crisp detail
-    sm = cv2.GaussianBlur(cv2.resize(np.clip(x-0.7, 0, 1), (W//4, H//4), interpolation=cv2.INTER_AREA), (0, 0), 8)
-    return x + 0.22*cv2.resize(sm, (W, H))                           # soft bloom on lights
+    sm = cv2.GaussianBlur(cv2.resize(np.clip(x-0.6, 0, 1), (W//4, H//4), interpolation=cv2.INTER_AREA), (0, 0), 8)
+    return x + 0.26*cv2.resize(sm, (W, H))                           # soft bloom on lights
 
 def spotlight(img, m, d):
     """subject stays natural, world around falls to dim, desaturated, soft; with faint rim light"""
