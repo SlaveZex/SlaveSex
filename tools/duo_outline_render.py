@@ -369,6 +369,149 @@ def clones(img, t, s):
     o3 = cv2.GaussianBlur(cv2.dilate(np.clip(occl*1.6, 0, 1), KER[2]), (0, 0), 1.2)[..., None]
     return out*(1-o3) + img*o3
 
+for _n in ('sparkle', 'bolt', 'hundred', 'star'):
+    EMO[_n] = np.asarray(_PI.open(f'emo/{_n}.png').convert('RGBA')).astype(np.float32)/255
+def _head_raw(k, iid):
+    for it in TR.get(k, []):
+        if it['id'] != iid: continue
+        m = it['mask']; x0, y0, x1, y1 = [int(v) for v in it['box']]; bh = y1-y0
+        band = m[y0+int(bh*0.15):y0+int(bh*0.35), x0:x1]
+        ys, xs = np.nonzero(band > 127)
+        if len(xs) == 0: return None
+        cx = int(np.median(xs))+x0; hw = max(int((x1-x0)*0.16), 8)
+        col = m[:, max(cx-hw, 0):cx+hw]
+        rows = np.nonzero((col > 127).sum(1) > hw*0.5)[0]; rows = rows[rows >= y0-5]
+        if len(rows) == 0: return None
+        top = rows.min()
+        xs2 = np.nonzero(m[min(top+int(bh*0.06), H-1), :] > 127)[0]
+        xs2 = xs2[(xs2 > cx-hw*2) & (xs2 < cx+hw*2)]
+        hc = xs2.mean() if len(xs2) else cx
+        hwid = (xs2.max()-xs2.min()) if len(xs2) > 2 else hw*2
+        return hc, top, hwid
+    return None
+def head_at(s, iid):
+    """temporally smoothed head top (x, y, width)"""
+    k = int(TKEYS[np.argmin(np.abs(TKEYS - int(round(s*SFPS))))])
+    pts = []
+    for dk in (-4, -2, 0, 2, 4):
+        r = _head_raw(k+dk, iid)
+        if r: pts.append((r, math.exp(-(dk/3)**2)))
+    if not pts: return None
+    w = sum(p[1] for p in pts)
+    return tuple(sum(p[0][j]*p[1] for p in pts)/w for j in range(3))
+
+def paste2(img, rgba, cx, cy, sx, sy, ang=0.0, alpha=1.0, glow=None):
+    h0, w0 = rgba.shape[:2]
+    if sx < 1 or sy < 1 or alpha <= 0.01: return img
+    a = math.radians(ang); c, s_ = math.cos(a), math.sin(a)
+    kx, ky = sx/w0, sy/h0
+    M = np.float32([[c*kx, -s_*ky, 0], [s_*kx, c*ky, 0]])
+    M[0, 2] = cx - (M[0, 0]*w0/2 + M[0, 1]*h0/2); M[1, 2] = cy - (M[1, 0]*w0/2 + M[1, 1]*h0/2)
+    lay = cv2.warpAffine(rgba, M, (W, H), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0))
+    al = lay[..., 3:4]*alpha
+    sz = max(sx, sy)
+    sh = cv2.GaussianBlur(np.roll(np.roll(al[..., 0], int(sz*0.06), 0), int(sz*0.04), 1), (0, 0), sz*0.06)[..., None]
+    img = img*(1 - sh*0.4)
+    if glow is not None:
+        g = cv2.GaussianBlur(al[..., 0], (0, 0), sz*0.22)[..., None]
+        img = img + g*np.array(glow, np.float32)*0.9
+    return img*(1-al) + lay[..., :3]*al
+
+def bounce(x):
+    x = clamp01(x); n, d = 7.5625, 2.75
+    if x < 1/d: return n*x*x
+    if x < 2/d: x -= 1.5/d; return n*x*x + 0.75
+    if x < 2.5/d: x -= 2.25/d; return n*x*x + 0.9375
+    x -= 2.625/d; return n*x*x + 0.984375
+
+GOLD, ORANGE, PINK, CYAN, YEL = (1, .8, .2), (1, .45, .1), (1, .2, .55), (.2, .9, .9), (1, .95, .3)
+# t0, t1, emoji, id, mode, size-factor, ox, oy, enter, glow, sparkles
+EV2 = [
+    (0.98, 1.84, 'fire', 2, 'head', 1.3, 0, -0.55, 'pop', ORANGE, False),
+    (2.30, 2.72, 'bolt', 2, 'side', 0.9, -1, 0.25, 'zoom', YEL, False),
+    (2.36, 2.72, 'bolt', 2, 'side', 0.9, 1, 0.25, 'zoom', YEL, False),
+    (5.58, 6.44, 'fire', 2, 'head', 1.3, 0, -0.55, 'spin', ORANGE, True),
+    (7.83, 8.24, 'hundred', 155, 'side', 1.0, 1, 0.1, 'pop', PINK, False),
+    (9.85, 10.5, 'heart', 154, 'float', 0.8, -1, 0, 'pop', PINK, False),
+    (9.95, 10.5, 'heart', 123, 'float', 0.8, 1, 0, 'pop', PINK, False),
+    (10.15, 10.58, 'cool', 155, 'face', 1.18, 0, 0, 'drop', None, False),
+    (12.05, 12.85, 'heart', 174, 'float', 0.8, -1, 0, 'pop', PINK, False),
+    (12.15, 12.85, 'heart', 123, 'float', 0.8, 1, 0, 'pop', PINK, False),
+    (12.95, 13.82, 'crown', 155, 'crown', 1.25, 0, 0, 'drop', GOLD, True),
+    (14.76, 15.12, 'star', 155, 'burst', 0.7, 0, 0, 'zoom', GOLD, False),
+]
+def last_beat_dt(t):
+    i = beat_idx(t); return t - BEATS[i] if i >= 0 else 9
+def emojis2(img, t, s):
+    s = min(s, DUR - 2/SFPS)
+    for (a, b, nm, iid, mode, fac, ox, oy, enter, glow, spark) in EV2:
+        if not (a <= t < b + 0.4): continue
+        hd = head_at(s, iid)
+        if hd is None: continue
+        hx, hy, hw = hd; hw = max(hw, 40)
+        size = hw*fac
+        if mode == 'head': cx, cy = hx, hy + oy*hw*1.4 - size*0.1
+        elif mode == 'crown': cx, cy = hx, hy - size*0.28
+        elif mode == 'face': cx, cy = hx, hy + hw*0.62
+        elif mode == 'side': cx, cy = hx + ox*hw*1.35, hy + oy*hw*2
+        elif mode == 'float': cx, cy = hx + ox*hw*1.25 + 14*math.sin((t-a)*6), hy - 30 - 70*(t-a)
+        else: cx, cy = hx, hy + hw*1.2
+        u = (t - a)/0.24
+        alive = t < b
+        if mode == 'burst':                       # radial star burst
+            for j in range(10):
+                ang0 = j*36 + 15; r = 40 + 520*ease_out((t-a)/0.35)
+                fa = 1 - ease_in((t-a-0.15)/0.25)
+                img = paste2(img, EMO['star'], cx + r*math.cos(math.radians(ang0)), cy + r*math.sin(math.radians(ang0)),
+                             size*0.6*fa, size*0.6*fa, (t-a)*500, fa, glow)
+            continue
+        if alive:
+            sc, ang, dy, al = 1.0, 0.0, 0.0, 1.0
+            if enter == 'pop': sc = ease_back(u, 2.6)
+            elif enter == 'spin': sc = ease_out(u); ang = 540*(1-ease_out(u))
+            elif enter == 'zoom': sc = 1 + 2.2*(1-ease_snap(u)); al = clamp01(u*2)
+            elif enter == 'drop': dy = -(hy + 200)*(1-bounce((t-a)/0.42)); sc = 1
+            # squash & stretch on entry + beat pulse
+            sq = 0.22*math.exp(-(t-a)*9)*math.sin((t-a)*34)
+            bp = punch(last_beat_dt(t), 60, 9)
+            sx = size*sc*(1 + sq + 0.16*bp); sy = size*sc*(1 - sq + 0.1*bp)
+            if nm == 'fire': sy *= 1 + 0.08*math.sin(t*31); sx *= 1 + 0.05*math.sin(t*23)
+            out = 1 - ease_in((t-(b-0.12))/0.12)
+            if mode not in ('face', 'crown'): ang += 9*math.sin((t-a)*7)
+            if mode == 'crown': ang += 4*math.sin((t-a)*5)
+            img = paste2(img, EMO[nm], cx, cy + dy, sx*out, sy*out, ang, al, glow)
+            if spark:
+                for j in range(4):
+                    ph = (t-a)*2.2 + j*0.25
+                    tw = max(0.0, math.sin(ph*2*math.pi))
+                    rr = size*0.85
+                    px = cx + rr*math.cos(j*1.7 + (t-a)*2); py = cy + dy + rr*0.7*math.sin(j*1.7 + (t-a)*2)
+                    img = paste2(img, EMO['sparkle'], px, py, size*0.32*tw*out, size*0.32*tw*out, 0, 1, None)
+        else:                                     # exit burst: mini copies fly out and shrink
+            te = t - b
+            if te < 0.3 and mode not in ('face',):
+                for j in range(6):
+                    an = math.radians(j*60 + 20); r = 30 + 260*ease_out(te/0.3)
+                    k = (1 - te/0.3)
+                    img = paste2(img, EMO['sparkle'] if j % 2 else EMO[nm], cx + r*math.cos(an), cy + r*math.sin(an) + 200*te*te,
+                                 size*0.3*k, size*0.3*k, te*400, k, None)
+    # money burst (kept)
+    a, b = MONEY
+    if a <= t < b:
+        bx = None
+        k = int(TKEYS[np.argmin(np.abs(TKEYS - int(round(s*SFPS))))])
+        for it in TR.get(k, []):
+            if it['cls'] != 0 and it['conf'] > 0.5: bx = it['box']
+        ox_, oy_ = ((bx[0]+bx[2])/2, bx[1] + (bx[3]-bx[1])*0.3) if bx else (W*0.5, H*0.78)
+        for p in MONEY_P:
+            tt = t - a - p['dl']
+            if tt < 0: continue
+            x = ox_ + p['vx']*tt; y = oy_ + p['vy']*tt + 0.5*2600*tt*tt
+            fade = 1 - ease_in((t-(b-0.2))/0.2)
+            sz = p['sz']*ease_back(tt/0.15)
+            img = paste2(img, EMO['money'], x, y, sz, sz, p['rot']*tt, fade, (0.3, 1, 0.4))
+    return img
+
 def draw_outlines(img, t, s, lv_main, lv_ppl, lv_car, spot_d, reveal=1.0):
     mm, pp, cc, _ = layers_at(s)
     out = img
@@ -444,7 +587,7 @@ for k in range(nout):
     sm_ = (s0 + s1)/2 if t < DUR else s0
     if t < DUR: img = emerge(img, t, sm_); img = clones(img, t, sm_)
     img = draw_outlines(img, t, sm_, lv_main, lv_ppl, lv_car, spot_d, reveal)
-    if t < DUR: img = sticker(img, t, sm_); img = emojis(img, t, sm_)
+    if t < DUR + 0.3: img = emojis2(img, t, sm_)
     acc = np.zeros_like(img)
     for j in range(ns):
         z, ang, dx, dy = fit(*camera(t + SHUTTER*j/max(ns-1, 1)))
