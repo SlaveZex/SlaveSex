@@ -11,6 +11,7 @@ BEATS = [0.07,0.46,0.93,1.39,1.86,2.3,2.76,3.23,3.69,4.16,4.6,5.06,5.53,5.99,6.4
 CUTS = [3.967, 7.633, 11.167]
 DUR, TAIL = 15.1667, 0.3
 TOTAL = DUR + TAIL
+SCENE_GAIN = [1.22, 1.0, 0.93, 0.74]
 SPOT = [(0.93, 1.86), (5.53, 6.46), (12.91, 13.84)]
 SPIN360 = 9.22            # in-scene 360 spin (centered on this beat)
 ZOOMTHRU = 13.84          # in-scene zoom-through
@@ -125,7 +126,7 @@ def camera(t):
         cx, cy = main_center(remap(t))
         dx += -fw*z*(cx - W/2); dy += -fw*z*(cy - H/2)
     for i, b in enumerate(BEATS):
-        dt = t-b
+        dt = t-(b-1/60)
         if 0 <= dt < 1.2:
             strong = (i % 4 == 0) or i == len(BEATS)-1; sgn = 1 if (i//2) % 2 else -1
             z += (0.07 if strong else 0.02)*punch(dt)
@@ -647,6 +648,7 @@ for k in range(nout):
         img = sum(sf(s0+(s1-s0)*j/nsrc).astype(np.float32) for j in range(nsrc))/(255.0*nsrc)
     else:
         s0 = s1 = DUR - 2/SFPS; img = sf(s0).astype(np.float32)/255
+    img = img*SCENE_GAIN[scene_of(min(t, DUR-0.01))]
     img = grade(img)
     # outline levels: main always on, others pulse on beats, everything full in spotlight windows
     i = beat_idx(t)
@@ -674,7 +676,6 @@ for k in range(nout):
     if t < DUR: img = emerge(img, t, sm_); img = clones(img, t, sm_)
     img = draw_outlines(img, t, sm_, lv_main, lv_ppl, lv_car, spot_d, reveal)
     if t < DUR + 0.3: img = emojis2(img, t, sm_)
-    if t < DUR: img = text_front(img, t)
     acc = np.zeros_like(img)
     for j in range(ns):
         z, ang, dx, dy = fit(*camera(t + SHUTTER*j/max(ns-1, 1)))
@@ -689,7 +690,6 @@ for k in range(nout):
     if bloom > 0.01:
         sm = cv2.GaussianBlur(cv2.resize(y, (W//4, H//4)), (0, 0), 10)
         y = y*(1+bloom*0.5) + cv2.resize(sm, (W, H))*bloom
-    if t < 0.2: y = y*ease_out(t/0.2)
     if t >= DUR - 0.04: y = y*0
     # warm light leak sweeping across on transitions
     for c in CUTS + [SPIN360]:
