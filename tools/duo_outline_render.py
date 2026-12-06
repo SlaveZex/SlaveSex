@@ -598,6 +598,31 @@ def text_front(img, t):
     a3 = al[..., None]
     return img*(1-a3) + rgb*a3 + a3*0.15
 
+TRAIL_LAGS = [(0.045, 0.42), (0.09, 0.30), (0.135, 0.20), (0.18, 0.12)]
+def motion_trail(img, t, s):
+    """coloured echo trail of everyone's movement, always behind the live people"""
+    if t >= DUR: return img
+    mm, pp, _, _ = layers_at(s)
+    cur = np.clip(np.maximum(mm, pp), 0, 1)
+    out = img.copy()
+    boost = 1 + 0.8*max((punch(t-b, 60, 5) for b in BEATS if b <= t), default=0)
+    for j, (lag, a) in reversed(list(enumerate(TRAIL_LAGS))):
+        tl = t - lag
+        if tl < 0: continue
+        sl = remap(tl)
+        if scene_of(sl) != scene_of(s): continue
+        gm_, gp_, _, _ = layers_at(sl)
+        gm = np.clip(np.maximum(gm_, gp_), 0, 1)
+        moved = np.clip(gm - cur, 0, 1)                      # only where they are NOT now
+        if moved.max() < 0.05: continue
+        gimg = grade(sf(sl).astype(np.float32)/255*SCENE_GAIN[scene_of(sl)])
+        col = C2 if j % 2 == 0 else C1
+        ghost = gimg*0.45 + col*0.55
+        al = (moved*min(1.0, a*boost))[..., None]
+        out = out*(1-al) + ghost*al
+        out = out + cv2.GaussianBlur(moved, (0, 0), 6)[..., None]*col*a*0.35
+    return out
+
 def draw_outlines(img, t, s, lv_main, lv_ppl, lv_car, spot_d, reveal=1.0):
     mm, pp, cc, _ = layers_at(s)
     out = img
@@ -673,7 +698,7 @@ for k in range(nout):
             e = echo*0.8
             img = np.dstack([img[...,0], img[...,1]*(1-e) + g1[...,1]*e, img[...,2]*(1-e) + g2[...,2]*e])
     sm_ = (s0 + s1)/2 if t < DUR else s0
-    if t < DUR: img = emerge(img, t, sm_); img = clones(img, t, sm_)
+    if t < DUR: img = motion_trail(img, t, sm_); img = emerge(img, t, sm_); img = clones(img, t, sm_)
     img = draw_outlines(img, t, sm_, lv_main, lv_ppl, lv_car, spot_d, reveal)
     if t < DUR + 0.3: img = emojis2(img, t, sm_)
     acc = np.zeros_like(img)
